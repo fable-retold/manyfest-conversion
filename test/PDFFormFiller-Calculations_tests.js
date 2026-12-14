@@ -46,6 +46,58 @@ const dumpFieldValue = (pBinary, pPDFPath, pFieldName) =>
 	return null;
 };
 
+const appearanceText = (pPDFLib, pDocument, pFieldName) =>
+{
+	const tmpWidget = pDocument.getForm().getField(pFieldName).acroField.getWidgets()[0];
+	const tmpStream = pDocument.context.lookup(tmpWidget.getNormalAppearance());
+	return Buffer.from(pPDFLib.decodePDFRawStream(tmpStream).decode()).toString('latin1');
+};
+
+suite
+(
+	'PDFFormFiller: restoreRawFieldValues',
+	() =>
+	{
+		test('writes the raw value back and keeps the formatted appearance',
+			async function()
+			{
+				const libPDFLib = require('pdf-lib');
+				const tmpDocument = await libPDFLib.PDFDocument.create();
+				const tmpPage = tmpDocument.addPage([300, 200]);
+				const tmpForm = tmpDocument.getForm();
+				const tmpTotal = tmpForm.createTextField('Total');
+				tmpTotal.setText('1,129.0');
+				tmpTotal.addToPage(tmpPage, { x: 10, y: 10, width: 120, height: 20 });
+				const tmpNote = tmpForm.createTextField('Note');
+				tmpNote.setText('unchanged');
+				tmpNote.addToPage(tmpPage, { x: 10, y: 50, width: 120, height: 20 });
+
+				const tmpTempDir = libFS.mkdtempSync(libPath.join(libOS.tmpdir(), 'mfconv-raw-'));
+				const tmpPDFPath = libPath.join(tmpTempDir, 'filled.pdf');
+				try
+				{
+					libFS.writeFileSync(tmpPDFPath, await tmpDocument.save());
+					const tmpBefore = await libPDFLib.PDFDocument.load(libFS.readFileSync(tmpPDFPath), { updateMetadata: false });
+					const tmpAppearanceBefore = appearanceText(libPDFLib, tmpBefore, 'Total');
+
+					const tmpFiller = new libPDFFormFiller(new libPict(), {}, 'PDFFormFiller');
+					const tmpCount = await tmpFiller.restoreRawFieldValues(tmpPDFPath, { 'Total': '1129', 'Missing': '1' });
+					libAssert.equal(tmpCount, 1);
+
+					const tmpOut = await libPDFLib.PDFDocument.load(libFS.readFileSync(tmpPDFPath), { updateMetadata: false });
+					libAssert.equal(tmpOut.getForm().getTextField('Total').getText(), '1129');
+					libAssert.equal(tmpOut.getForm().getTextField('Note').getText(), 'unchanged');
+					libAssert.equal(appearanceText(libPDFLib, tmpOut, 'Total'), tmpAppearanceBefore);
+				}
+				finally
+				{
+					try { libFS.unlinkSync(tmpPDFPath); } catch (pError) { /* ignore */ }
+					try { libFS.rmdirSync(tmpTempDir); } catch (pError) { /* ignore */ }
+				}
+			});
+	}
+);
+
 suite
 (
 	'PDFFormFiller: fill-with-calculations end-to-end (needs pdftk + the 1907J fixture)',
@@ -111,17 +163,23 @@ suite
 					await tmpFiller.fillPDFWithCalculations(tmpManyfest, tmpSource, TEMPLATE_1907J, tmpOutputPath, tmpReport, tmpReporter, tmpCalculator, { Calculate: true });
 					libAssert.equal(libFS.existsSync(tmpOutputPath), true);
 
-					// Values come out computed AND formatted, exactly as Acrobat's calculate + format scripts produce.
-					libAssert.equal(dumpFieldValue(_pdftk, tmpOutputPath, 'E DRY WEIGHT OF CORE C  D g_1'), '1,129.0');
-					libAssert.equal(dumpFieldValue(_pdftk, tmpOutputPath, 'F VOLUME OF CORE B  A cc_1'), '498.0');
-					libAssert.equal(dumpFieldValue(_pdftk, tmpOutputPath, 'G CORE SPECIFIC GRAVITY E  F_1'), '2.267');
+					// Values are computed by the form's calculate scripts and stored raw, as Acrobat stores them,
+					// so a viewer's own recalculation can parse them.
+					libAssert.equal(dumpFieldValue(_pdftk, tmpOutputPath, 'E DRY WEIGHT OF CORE C  D g_1'), '1129');
+					libAssert.equal(dumpFieldValue(_pdftk, tmpOutputPath, 'F VOLUME OF CORE B  A cc_1'), '498');
+					libAssert.equal(Number(dumpFieldValue(_pdftk, tmpOutputPath, 'G CORE SPECIFIC GRAVITY E  F_1')).toFixed(3), '2.267');
 					libAssert.equal(dumpFieldValue(_pdftk, tmpOutputPath, 'H AVG Gmm VALUE_1'), '2.422');
-					libAssert.equal(dumpFieldValue(_pdftk, tmpOutputPath, 'I  CORE COMPACTION G  H 100_1'), '93.60');
+					libAssert.equal(Number(dumpFieldValue(_pdftk, tmpOutputPath, 'I  CORE COMPACTION G  H 100_1')).toFixed(2), '93.60');
+
+					// The appearances show the format scripts' display strings, exactly as Acrobat draws them.
+					const libPDFLib = require('pdf-lib');
+					const tmpOutDoc = await libPDFLib.PDFDocument.load(libFS.readFileSync(tmpOutputPath), { updateMetadata: false });
+					libAssert.ok(appearanceText(libPDFLib, tmpOutDoc, 'E DRY WEIGHT OF CORE C  D g_1').includes('(1,129.0)'));
+					libAssert.ok(appearanceText(libPDFLib, tmpOutDoc, 'F VOLUME OF CORE B  A cc_1').includes('(498.0)'));
+					libAssert.ok(appearanceText(libPDFLib, tmpOutDoc, 'I  CORE COMPACTION G  H 100_1').includes('(93.60)'));
 
 					// I is in-spec (93.60 >= 86), so the form's own validate script colors it black --
 					// overriding the stale red baked into the template's /DA.
-					const libPDFLib = require('pdf-lib');
-					const tmpOutDoc = await libPDFLib.PDFDocument.load(libFS.readFileSync(tmpOutputPath), { updateMetadata: false });
 					const tmpIField = tmpOutDoc.getForm().getField('I  CORE COMPACTION G  H 100_1');
 					const tmpDAObj = tmpIField.acroField.dict.get(libPDFLib.PDFName.of('DA'));
 					const tmpDA = (typeof(tmpDAObj.decodeText) === 'function') ? tmpDAObj.decodeText() : tmpDAObj.asString();
