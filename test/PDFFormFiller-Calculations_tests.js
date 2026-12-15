@@ -100,6 +100,76 @@ suite
 
 suite
 (
+	'PDFFormFiller: raw value write-back after formatting',
+	() =>
+	{
+		const fillWithStubs = async (pRestore) =>
+		{
+			const tmpFable = new libPict();
+			tmpFable.addServiceType('PDFFormFiller', libPDFFormFiller);
+			tmpFable.addServiceType('ConversionReport', libConversionReport);
+			const tmpFiller = tmpFable.instantiateServiceProvider('PDFFormFiller');
+			const tmpReporter = tmpFable.instantiateServiceProvider('ConversionReport');
+
+			const tmpManyfest = new libManyfest();
+			tmpManyfest.loadManifest(
+				{
+					Scope: 'Stub',
+					Descriptors:
+						{
+							'Total': { TargetFieldName: 'Total' },
+							'Count': { TargetFieldName: 'Count' },
+							'When': { TargetFieldName: 'When' }
+						}
+				});
+			const tmpSource = { Total: '1129', Count: '2177', When: '11/30/2026' };
+			const tmpCalculator =
+				{
+					computeAll: async () => ({ Values: {}, DisplayValues: { Total: '1,129.0', Count: '2,177.0', When: '11/30/26' } })
+				};
+
+			tmpFiller.writeAndRunPDFTK = () => {};
+			const tmpRestoreCalls = [];
+			tmpFiller.restoreRawFieldValues = async (pPath, pRawValues) =>
+			{
+				tmpRestoreCalls.push(pRawValues);
+				return pRestore(pRawValues);
+			};
+
+			const tmpReport = tmpReporter.newReport('src', __filename, tmpManyfest);
+			await tmpFiller.fillPDFWithCalculations(tmpManyfest, tmpSource, __filename, libPath.join(libOS.tmpdir(), 'mfconv-unused.pdf'), tmpReport, tmpReporter, tmpCalculator, { Calculate: true });
+			return { Report: tmpReport, RestoreCalls: tmpRestoreCalls };
+		};
+
+		test('writes back only plain numbers, leaving formatted dates as stored',
+			async function()
+			{
+				const tmpResult = await fillWithStubs((pRawValues) => Object.keys(pRawValues).length);
+				libAssert.deepEqual(tmpResult.RestoreCalls, [ { Total: '1129', Count: '2177' } ]);
+				libAssert.equal(tmpResult.Report.Errors.length, 0);
+				libAssert.equal(tmpResult.Report.Warnings.length, 0);
+			});
+
+		test('a failed write-back is reported as an error',
+			async function()
+			{
+				const tmpResult = await fillWithStubs(() => { throw new Error('boom'); });
+				libAssert.equal(tmpResult.Report.Errors.length, 1);
+				libAssert.match(tmpResult.Report.Errors[0].Message, /Could not restore raw field values.*boom/);
+			});
+
+		test('a partial write-back is reported as a warning',
+			async function()
+			{
+				const tmpResult = await fillWithStubs(() => 1);
+				libAssert.equal(tmpResult.Report.Errors.length, 0);
+				libAssert.ok(tmpResult.Report.Warnings.some((pWarning) => /Restored raw values for 1 of 2 formatted fields/.test(pWarning.Message)));
+			});
+	}
+);
+
+suite
+(
 	'PDFFormFiller: fill-with-calculations end-to-end (needs pdftk + the 1907J fixture)',
 	() =>
 	{
@@ -146,13 +216,14 @@ suite
 								'Cw1': { TargetFieldName: 'C WEIGHT OF CORE  PAN oven dryg_1' },
 								'Dw1': { TargetFieldName: 'D WEIGHT OF PAN g_1' },
 								'Gmm1a': { TargetFieldName: 'fill_8' },
-								'Gmm1b': { TargetFieldName: 'fill_15' }
+								'Gmm1b': { TargetFieldName: 'fill_15' },
+								'Date1': { TargetFieldName: 'DATE' }
 							}
 					});
 				tmpManyfest.manifest = tmpManyfest.manifest || {};
 				tmpManyfest.manifest.SourceRootAddress = 'Data';
 
-				const tmpSource = { Data: { Aw1: '649', Bw1: '1147', Cw1: '1136', Dw1: '7', Gmm1a: '2.422', Gmm1b: '2.422' } };
+				const tmpSource = { Data: { Aw1: '649', Bw1: '1147', Cw1: '1136', Dw1: '7', Gmm1a: '2.422', Gmm1b: '2.422', Date1: '2026-12-14T12:00:00.000Z' } };
 
 				const tmpTempDir = libFS.mkdtempSync(libPath.join(libOS.tmpdir(), 'mfconv-calc-e2e-'));
 				const tmpOutputPath = libPath.join(tmpTempDir, 'filled-1907J.pdf');
@@ -177,6 +248,18 @@ suite
 					libAssert.ok(appearanceText(libPDFLib, tmpOutDoc, 'E DRY WEIGHT OF CORE C  D g_1').includes('(1,129.0)'));
 					libAssert.ok(appearanceText(libPDFLib, tmpOutDoc, 'F VOLUME OF CORE B  A cc_1').includes('(498.0)'));
 					libAssert.ok(appearanceText(libPDFLib, tmpOutDoc, 'I  CORE COMPACTION G  H 100_1').includes('(93.60)'));
+
+					// A date field keeps its formatted display string as its value, as Acrobat stores a typed date.
+					libAssert.equal(dumpFieldValue(_pdftk, tmpOutputPath, 'DATE'), '12/14/2026');
+					libAssert.equal(tmpReport.Stats.ErrorCount, 0);
+
+					// A viewer re-running the calculations from the stored values after an edit gets numbers, not NaN.
+					const tmpModel = await tmpCalculator.extractCalcModel(libFS.readFileSync(tmpOutputPath));
+					const tmpRecalc = tmpCalculator.runCalculations(tmpModel, { 'A WEIGHT OF CORE in water g_1': '650' }, {});
+					libAssert.ok(!Object.values(tmpRecalc.Values).some((pValue) => /NaN/.test(String(pValue))), `Recalculated values contain NaN: ${JSON.stringify(tmpRecalc.Values)}`);
+					libAssert.equal(String(tmpRecalc.Values['E DRY WEIGHT OF CORE C  D g_1']), '1129');
+					libAssert.equal(Number(tmpRecalc.Values['G CORE SPECIFIC GRAVITY E  F_1']).toFixed(3), '2.272');
+					libAssert.equal(Number(tmpRecalc.Values['I  CORE COMPACTION G  H 100_1']).toFixed(2), '93.81');
 
 					// I is in-spec (93.60 >= 86), so the form's own validate script colors it black --
 					// overriding the stale red baked into the template's /DA.

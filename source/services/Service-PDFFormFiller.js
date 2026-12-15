@@ -569,7 +569,8 @@ class PDFFormFiller extends libFableServiceProviderBase
 				}
 
 				// (2) Apply Format (display) results -- pdftk draws each field's appearance from the formatted
-				// string. The raw value is kept so it can be written back as the field's value after the fill.
+				// string. A raw numeric value is kept so it can be written back as the field's value after the
+				// fill; other formats (dates, phone numbers) store the display string, as Acrobat does.
 				if (tmpOptions.Format !== false)
 				{
 					const tmpDisplay = tmpResult.DisplayValues || {};
@@ -582,7 +583,7 @@ class PDFFormFiller extends libFableServiceProviderBase
 							const tmpField = tmpFields[tmpIndexByName[tmpName]];
 							const tmpRaw = (tmpField.Value === null || tmpField.Value === undefined) ? '' : String(tmpField.Value);
 							const tmpFormatted = (tmpDisplay[tmpName] === null || tmpDisplay[tmpName] === undefined) ? '' : String(tmpDisplay[tmpName]);
-							if (tmpFormatted !== tmpRaw)
+							if (tmpFormatted !== tmpRaw && tmpRaw.trim() !== '' && Number.isFinite(Number(tmpRaw)))
 							{
 								tmpRawValues[tmpName] = tmpRaw;
 							}
@@ -651,13 +652,18 @@ class PDFFormFiller extends libFableServiceProviderBase
 
 		if (Object.keys(tmpRawValues).length > 0)
 		{
+			const tmpExpected = Object.keys(tmpRawValues).length;
 			try
 			{
-				await this.restoreRawFieldValues(pOutputPDFPath, tmpRawValues);
+				const tmpRestored = await this.restoreRawFieldValues(pOutputPDFPath, tmpRawValues);
+				if (tmpRestored < tmpExpected)
+				{
+					pConversionReportService.logWarning(pReport, null, null, `Restored raw values for ${tmpRestored} of ${tmpExpected} formatted fields; the rest keep their display string and may not recalculate in a viewer.`);
+				}
 			}
 			catch (pError)
 			{
-				pConversionReportService.logWarning(pReport, null, null, `Could not restore raw field values after formatting: ${pError.message}`);
+				pConversionReportService.logError(pReport, null, null, `Could not restore raw field values after formatting; calculated fields may show NaN once edited in a viewer: ${pError.message}`);
 			}
 		}
 
