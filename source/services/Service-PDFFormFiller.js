@@ -535,6 +535,7 @@ class PDFFormFiller extends libFableServiceProviderBase
 		const tmpResolved = this.resolveMappedValues(pMappingManyfest, pSourceData, pReport, pConversionReportService);
 		const tmpFields = tmpResolved.Fields.slice();
 		let tmpColors = {};
+		const tmpRawValues = {};
 
 		// Run the form's own scripts (calculate, then format + validate), seeded with the resolved
 		// inputs -- exactly the actions Acrobat runs -- so derived values, display formatting, and
@@ -567,7 +568,9 @@ class PDFFormFiller extends libFableServiceProviderBase
 					pConversionReportService.logSuccess(pReport, tmpName, '(calculated by form JavaScript)', tmpValue);
 				}
 
-				// (2) Apply Format (display) results -- the value pdftk renders becomes the formatted string.
+				// (2) Apply Format (display) results -- pdftk draws each field's appearance from the formatted
+				// string. A raw numeric value is kept so it can be written back as the field's value after the
+				// fill; other formats (dates, phone numbers) store the display string, as Acrobat does.
 				if (tmpOptions.Format !== false)
 				{
 					const tmpDisplay = tmpResult.DisplayValues || {};
@@ -577,7 +580,14 @@ class PDFFormFiller extends libFableServiceProviderBase
 						const tmpName = tmpDisplayNames[i];
 						if (Object.prototype.hasOwnProperty.call(tmpIndexByName, tmpName))
 						{
-							tmpFields[tmpIndexByName[tmpName]].Value = tmpDisplay[tmpName];
+							const tmpField = tmpFields[tmpIndexByName[tmpName]];
+							const tmpRaw = (tmpField.Value === null || tmpField.Value === undefined) ? '' : String(tmpField.Value);
+							const tmpFormatted = (tmpDisplay[tmpName] === null || tmpDisplay[tmpName] === undefined) ? '' : String(tmpDisplay[tmpName]);
+							if (tmpFormatted !== tmpRaw && tmpRaw.trim() !== '' && Number.isFinite(Number(tmpRaw)))
+							{
+								tmpRawValues[tmpName] = tmpRaw;
+							}
+							tmpField.Value = tmpDisplay[tmpName];
 						}
 					}
 				}
@@ -640,8 +650,65 @@ class PDFFormFiller extends libFableServiceProviderBase
 			}
 		}
 
+		if (Object.keys(tmpRawValues).length > 0)
+		{
+			const tmpExpected = Object.keys(tmpRawValues).length;
+			try
+			{
+				const tmpRestored = await this.restoreRawFieldValues(pOutputPDFPath, tmpRawValues);
+				if (tmpRestored < tmpExpected)
+				{
+					pConversionReportService.logWarning(pReport, null, null, `Restored raw values for ${tmpRestored} of ${tmpExpected} formatted fields; the rest keep their display string and may not recalculate in a viewer.`);
+				}
+			}
+			catch (pError)
+			{
+				pConversionReportService.logError(pReport, null, null, `Could not restore raw field values after formatting; calculated fields may show NaN once edited in a viewer: ${pError.message}`);
+			}
+		}
+
 		pConversionReportService.finalize(pReport);
 		return pReport;
+	}
+
+	/**
+	 * Write raw values back into filled fields whose appearance was drawn from a formatted display
+	 * string, keeping that appearance. A viewer shows the formatted appearance, but its calculate and
+	 * format scripts read the field value, so the value must stay parseable ("1129", not "1,129.0").
+	 *
+	 * @param {string} pPDFPath - A filled PDF, rewritten in place
+	 * @param {Object<string, string>} pRawValues - fieldName -> raw value
+	 * @returns {Promise<number>} how many fields were rewritten
+	 */
+	async restoreRawFieldValues(pPDFPath, pRawValues)
+	{
+		const libPDFLib = require('pdf-lib');
+		const tmpDocument = await libPDFLib.PDFDocument.load(libFS.readFileSync(pPDFPath), { ignoreEncryption: true, updateMetadata: false });
+		const tmpFields = tmpDocument.getForm().getFields();
+		let tmpCount = 0;
+		for (let i = 0; i < tmpFields.length; i++)
+		{
+			let tmpName = '';
+			try
+			{
+				tmpName = tmpFields[i].getName();
+			}
+			catch (pError)
+			{
+				tmpName = '';
+			}
+			if (!tmpName || !Object.prototype.hasOwnProperty.call(pRawValues, tmpName))
+			{
+				continue;
+			}
+			tmpFields[i].acroField.dict.set(libPDFLib.PDFName.of('V'), libPDFLib.PDFHexString.fromText(pRawValues[tmpName]));
+			tmpCount++;
+		}
+		if (tmpCount > 0)
+		{
+			libFS.writeFileSync(pPDFPath, await tmpDocument.save({ updateFieldAppearances: false }));
+		}
+		return tmpCount;
 	}
 
 	/**
